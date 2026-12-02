@@ -109,6 +109,13 @@
     }
     .file-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .file-chip b { color: var(--accent); }
+    .file-remove {
+      display: inline-grid; place-items: center; width: 20px; height: 20px; margin: -3px -5px -3px 1px;
+      padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--muted);
+      cursor: pointer; font-size: 16px; line-height: 1;
+    }
+    .file-remove:hover { background: var(--surface-2); color: var(--red); }
+    .file-remove:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
     .workspace { display: none; margin-top: 22px; }
     .workspace.ready { display: block; }
@@ -417,6 +424,7 @@
         page: 1,
         pageSize: 25,
         uid: 0,
+        fileUid: 0,
         selectedCase: ""
       };
 
@@ -516,7 +524,7 @@
         return { records: records, issues: issues };
       }
 
-      function validateRecord(record, fileName, line) {
+      function validateRecord(record, fileName, line, fileId) {
         var missing = [];
         ["run_id", "execution_key", "case.case_id", "judge.model_key", "response.status"].forEach(function (path) {
           if (get(record, path, "") === "") missing.push(path);
@@ -525,6 +533,7 @@
           state.log.push({
             level: "warning",
             file: fileName,
+            fileId: fileId,
             line: line,
             message: "Record is missing expected fields: " + missing.join(", ")
           });
@@ -534,6 +543,7 @@
           state.log.push({
             level: "warning",
             file: fileName,
+            fileId: fileId,
             line: line,
             message: validationErrors.length + " output-schema validation error(s): " + validationErrors.join("; ")
           });
@@ -564,24 +574,27 @@
         if (!files.length) return;
         for (var i = 0; i < files.length; i += 1) {
           var file = files[i];
+          state.fileUid += 1;
+          var fileId = "file-" + state.fileUid;
           try {
             var text = await file.text();
             var parsed = parseText(text, file.name);
-            parsed.issues.forEach(function (issue) { state.log.push(issue); });
+            parsed.issues.forEach(function (issue) { issue.fileId = fileId; state.log.push(issue); });
             var added = 0;
             parsed.records.forEach(function (item) {
               if (!item.record || typeof item.record !== "object" || Array.isArray(item.record)) {
-                state.log.push({ level: "error", file: file.name, line: item.line, message: "Expected a result object." });
+                state.log.push({ level: "error", file: file.name, fileId: fileId, line: item.line, message: "Expected a result object." });
                 return;
               }
               state.uid += 1;
-              validateRecord(item.record, file.name, item.line);
-              state.imported.push({ record: item.record, file: file.name, line: item.line, uid: state.uid });
+              validateRecord(item.record, file.name, item.line, fileId);
+              state.imported.push({ record: item.record, file: file.name, fileId: fileId, line: item.line, uid: state.uid });
               added += 1;
             });
-            state.files.push({ name: file.name, size: file.size, records: added, issues: parsed.issues.length });
+            state.files.push({ id: fileId, name: file.name, size: file.size, records: added, issues: parsed.issues.length });
           } catch (error) {
-            state.log.push({ level: "error", file: file.name, message: "Could not read file: " + error.message });
+            state.log.push({ level: "error", file: file.name, fileId: fileId, message: "Could not read file: " + error.message });
+            state.files.push({ id: fileId, name: file.name, size: file.size, records: 0, issues: 1 });
           }
         }
         rebuildActive();
@@ -611,8 +624,24 @@
 
       function renderFiles() {
         el("fileStrip").innerHTML = state.files.map(function (file) {
-          return '<div class="file-chip" title="' + esc(file.name) + '"><b>✓</b><span>' + esc(file.name) + '</span><small class="muted">' + formatInt(file.records) + '</small></div>';
+          return '<div class="file-chip" title="' + esc(file.name) + '"><b>✓</b><span>' + esc(file.name) + '</span><small class="muted">' + formatInt(file.records) + '</small><button class="file-remove" type="button" data-remove-file="' + esc(file.id) + '" aria-label="Remove ' + esc(file.name) + '" title="Remove file">×</button></div>';
         }).join("");
+        el("fileStrip").querySelectorAll("[data-remove-file]").forEach(function (button) {
+          button.addEventListener("click", function () { removeFile(button.dataset.removeFile); });
+        });
+      }
+
+      function removeFile(fileId) {
+        var file = state.files.find(function (item) { return item.id === fileId; });
+        if (!file) return;
+        state.files = state.files.filter(function (item) { return item.id !== fileId; });
+        state.imported = state.imported.filter(function (item) { return item.fileId !== fileId; });
+        state.log = state.log.filter(function (item) { return item.fileId !== fileId; });
+        state.page = 1;
+        state.selectedCase = "";
+        closeDrawer();
+        renderAll();
+        toast(file.name + " removed");
       }
 
       function metric(label, value, hint) {

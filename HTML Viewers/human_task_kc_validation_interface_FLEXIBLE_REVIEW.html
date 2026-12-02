@@ -45,6 +45,7 @@ button,input,textarea,select{font:inherit;color:inherit}
 .actions{display:flex;gap:7px;flex-wrap:wrap}
 .btn{border:1px solid var(--line);background:#fff;border-radius:8px;padding:8px 11px;cursor:pointer;font-weight:750;font-size:11px}
 .btn.primary{background:var(--accent);color:#fff;border-color:var(--accent)}
+.hidden-file{display:none}
 .workspace{width:100%;max-width:1540px;margin:0 auto;display:grid;grid-template-columns:minmax(0,1.25fr) minmax(440px,.75fr);gap:14px;align-items:stretch;flex:1;min-height:0}
 .panel{background:#fff;border:1px solid var(--line);border-radius:13px;box-shadow:var(--shadow);overflow:hidden;min-height:0;display:flex;flex-direction:column}
 .panel-head{padding:12px 14px;border-bottom:1px solid var(--line);background:#fbfcfe}
@@ -155,6 +156,8 @@ details.more summary{cursor:pointer;font-weight:800}
     <div><h2 id="pageTitle"></h2><p id="pageSub"></p></div>
     <div class="actions">
       <button class="btn" id="instructionsBtn">Instructions</button>
+      <button class="btn" id="importCsvBtn">Import report CSV</button>
+      <input class="hidden-file" id="importCsvInput" type="file" accept=".csv,text/csv">
       <button class="btn" id="backupBtn">Download backup JSON</button>
       <button class="btn primary" id="csvBtn">Download report CSV</button>
     </div>
@@ -227,6 +230,7 @@ details.more summary{cursor:pointer;font-weight:800}
       <li>If another KC not shown in green/yellow is relevant, find it in the scrollable Other KCs list and add it. It will appear as a white decision card.</li>
       <li>Green/yellow colors are search aids only. They do not mean the item is correct.</li>
       <li>You do not have to make a decision for every listed Task or KC. Mark only the items you are comfortable evaluating, and you may mark the case reviewed at any time.</li>
+      <li>Use <b>Import report CSV</b> to restore or merge a previously downloaded report. Rows are matched by case ID, item type, and item ID.</li>
       <li>When all cases are complete, download the CSV report and return it to the researcher.</li>
     </ol>
     <button class="btn primary" id="closeInstructions">Close</button>
@@ -581,6 +585,109 @@ function renderAll(){const c=currentCase();renderSidebar();renderConversation(c)
 function changeCase(d){commit();state.current=Math.max(0,Math.min(DATA.cases.length-1,state.current+d));save();renderAll();window.scrollTo({top:0,behavior:"smooth"})}
 function download(name,text,type){const blob=new Blob([text],{type});const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),1000)}
 function csvCell(v){const s=String(v??"");return /[",\n]/.test(s)?'"'+s.replace(/"/g,'""')+'"':s}
+function parseCsv(text){
+  text=String(text||"").replace(/^\uFEFF/,"");
+  const rows=[];let row=[],field="",quoted=false;
+  for(let i=0;i<text.length;i++){
+    const ch=text[i];
+    if(quoted){
+      if(ch==='"'&&text[i+1]==='"'){field+='"';i++}
+      else if(ch==='"')quoted=false;
+      else field+=ch;
+    }else if(ch==='"'&&field==="")quoted=true;
+    else if(ch===","){row.push(field);field=""}
+    else if(ch==="\n"){
+      row.push(field);field="";
+      if(row.some(x=>x!==""))rows.push(row);
+      row=[];
+    }else if(ch!=="\r")field+=ch;
+  }
+  if(field!==""||row.length){row.push(field);if(row.some(x=>x!==""))rows.push(row)}
+  if(!rows.length)return[];
+  const headers=rows[0].map(x=>x.trim());
+  return rows.slice(1).map(values=>Object.fromEntries(headers.map((h,i)=>[h,values[i]??""])));
+}
+function csvBool(value){return /^(true|1|yes)$/i.test(String(value||"").trim())}
+function csvDecision(value){
+  const v=String(value||"").trim().toLowerCase().replace(/[\s-]+/g,"_");
+  if(v==="present")return"present";
+  if(v==="not_present"||v==="absent")return"not_present";
+  return"";
+}
+function csvRating(row,decision){
+  const raw=row.decision_strength_1_10||(decision==="present"?row.presence_strength_1_10:row.absence_strength_1_10);
+  if(raw===undefined||String(raw).trim()==="")return null;
+  const value=Number(raw);
+  return Number.isFinite(value)&&value>=1&&value<=10?value:null;
+}
+function ensureImportedItem(c,st,row){
+  const id=String(row.item_id||"").trim(),source=String(row.item_source||"").trim();
+  if(!id||source!=="human_added_other")return;
+  if(row.item_type==="task"){
+    if((c.candidate_tasks||[]).some(x=>x.task_id===id)||st.added_tasks.some(x=>x.task_id===id))return;
+    const found=(c.assignment_tasks||[]).find(x=>x.task_id===id);
+    st.added_tasks.push(found?{
+      task_id:found.task_id,official_task_id:found.official_task_id||found.task_id,
+      description:found.description||"",required_output:found.required_output||"",
+      assessed_behaviour:found.assessed_behaviour||"",support_basis:found.support_basis||"",
+      mapped_kcs:found.mapped_kcs||[]
+    }:{task_id:id,official_task_id:id,description:"Imported task",required_output:"",assessed_behaviour:"",support_basis:"",mapped_kcs:[]});
+  }else if(row.item_type==="kc"){
+    if((c.candidate_kcs||[]).some(x=>x.kc_id===id)||nearbyKcs(c).some(x=>x.kc_id===id)||st.added_kcs.some(x=>x.kc_id===id))return;
+    const found=(c.assignment_kcs||[]).find(x=>x.kc_id===id);
+    st.added_kcs.push(found?{
+      kc_id:found.kc_id,name:found.name||"",description:found.description||"",
+      related_task_ids:found.related_task_ids||[],successful_performance:found.successful_performance||"",
+      difficulty_signals:found.difficulty_signals||"",neighbor_reason:""
+    }:{kc_id:id,name:row.item_name||"Imported KC",description:"",related_task_ids:[],successful_performance:"",difficulty_signals:"",neighbor_reason:""});
+  }
+}
+async function importCsv(file){
+  if(!file)return;
+  try{
+    const rows=parseCsv(await file.text());
+    if(!rows.length)throw new Error("The CSV contains no data rows.");
+    const required=["case_id","item_type","item_id","human_decision"];
+    const missing=required.filter(h=>!Object.prototype.hasOwnProperty.call(rows[0],h));
+    if(missing.length)throw new Error("Missing required column(s): "+missing.join(", "));
+    const casesById=new Map(DATA.cases.map((c,i)=>[c.case_id,{c,i}]));
+    const touched=new Set();let matched=0,ignored=0;
+    rows.forEach(row=>{
+      const match=casesById.get(String(row.case_id||"").trim());
+      const kind=String(row.item_type||"").trim().toLowerCase();
+      const id=String(row.item_id||"").trim();
+      if(!match||(kind!=="task"&&kind!=="kc")||!id){ignored++;return}
+      row.item_type=kind;
+      const st=caseState(match.c.case_id),decision=csvDecision(row.human_decision),rating=csvRating(row,decision);
+      ensureImportedItem(match.c,st,row);
+      const itemExists=(kind==="task"?allMainTasks(match.c):allMainKcs(match.c)).some(x=>(kind==="task"?x.task_id:x.kc_id)===id);
+      if(!itemExists){ignored++;return}
+      const decisions=kind==="task"?st.task_decisions:st.kc_decisions;
+      const ratings=kind==="task"?st.task_ratings:st.kc_ratings;
+      if(decision)decisions[id]=decision;else delete decisions[id];
+      if(decision&&rating!==null)ratings[id]=rating;else delete ratings[id];
+      if(kind==="kc"){
+        if(decision==="present"&&row.human_presence_category)st.kc_presence_categories[id]=row.human_presence_category;
+        else delete st.kc_presence_categories[id];
+      }
+      if(Object.prototype.hasOwnProperty.call(row,"case_notes"))st.notes=row.case_notes||"";
+      if(String(row.case_reviewed||"").trim()!=="")st.reviewed=csvBool(row.case_reviewed);
+      if(!state.evaluator_id&&row.evaluator_id)state.evaluator_id=row.evaluator_id;
+      touched.add(match.c.case_id);matched++;
+    });
+    if(!matched)throw new Error("No CSV rows matched cases and items in this viewer.");
+    const firstCase=DATA.cases.findIndex(c=>touched.has(c.case_id));
+    if(firstCase>=0)state.current=firstCase;
+    save();
+    document.getElementById("evaluatorId").value=state.evaluator_id||"";
+    renderAll();
+    alert(`CSV import complete. ${matched} row${matched===1?"":"s"} loaded across ${touched.size} case${touched.size===1?"":"s"}.${ignored?` ${ignored} unmatched row${ignored===1?" was":"s were"} ignored.`:""}`);
+  }catch(error){
+    alert("Could not import CSV: "+error.message);
+  }finally{
+    document.getElementById("importCsvInput").value="";
+  }
+}
 function rowFor(base,itemType,item,source,decision,rating,category){
   return {
     ...base,
@@ -643,6 +750,8 @@ document.getElementById("caseReviewed").onchange=e=>{
   renderSidebar();
 };
 document.getElementById("csvBtn").onclick=exportCsv;
+document.getElementById("importCsvBtn").onclick=()=>document.getElementById("importCsvInput").click();
+document.getElementById("importCsvInput").onchange=e=>importCsv(e.target.files[0]);
 document.getElementById("backupBtn").onclick=exportBackup;
 document.getElementById("instructionsBtn").onclick=()=>document.getElementById("instructionsModal").classList.add("open");
 document.getElementById("closeInstructions").onclick=()=>document.getElementById("instructionsModal").classList.remove("open");

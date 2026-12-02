@@ -4,3 +4,4 @@
 *.env
 
 /llm_judge_runner/.env
+/artifacts/
